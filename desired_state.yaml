@@ -1,0 +1,18 @@
+npm_xyz: "102"
+syslog_server: 10.0.137.175
+
+guardian:
+  poll_interval: 15
+  max_heal_attempts: 3
+
+router_policy:
+  loopback:
+    name: Loopback102
+    ip: 10.102.102.1
+    mask: 255.255.255.255
+    description: PROTECTED_BY_GUARDIAN_102
+
+switch_policy:
+  critical_vlan:
+    id: 602
+    name: GUARDIAN_102
