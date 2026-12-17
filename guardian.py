@@ -2,22 +2,38 @@ import os
 import csv
 import time
 import yaml
+import subprocess
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from netmiko import ConnectHandler
 
 INVENTORY_FILE = "inventory.yaml"
 POLICY_FILE = "desired_state.yaml"
+PLAYBOOK = "deploy_golden.yaml"
+
+MAX_HEAL_ATTEMPTS = 3
+
+DEVICE_ORDER = [
+    "R1-102", "CORE-102", "S1-102",
+    "S2-102", "S3-102", "S4-102", "S5-102"
+]
 
 HOSTNAMES = {
-    "R1-102": "Router-102",
-    "CORE-102": "Switch-102",
-    "S1-102": "S1-102",
-    "S2-102": "S2-102",
-    "S3-102": "S3-102",
-    "S4-102": "S4-102",
-    "S5-102": "S5-102"
+    name: name for name in DEVICE_ORDER
 }
+
+LABELS = {
+    "hostname": "GS-01 hostname",
+    "syslog": "GS-02 syslog",
+    "loopback": "GS-03 Loopback102",
+    "vlan": "GS-04 VLAN 602"
+}
+
+incident = None
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def load_data():
@@ -31,104 +47,152 @@ def load_data():
 
 
 def get_devices(inventory):
-    devices = []
+    devices = {}
 
-    for group, role in [("routers", "router"), ("switches", "switch")]:
+    for group in ["routers", "switches"]:
         hosts = inventory["all"]["children"][group]["hosts"]
 
         for name, data in hosts.items():
-            devices.append({
+            devices[name] = {
                 "name": name,
-                "role": role,
                 "host": data["ansible_host"]
-            })
+            }
 
     return devices
 
 
-def short_name(name):
-    return name.replace("-102", "")
+def connect_device(device, variables):
+    params = {
+        "device_type": "cisco_ios",
+        "host": device["host"],
+        "username": variables["ansible_user"],
+        "password": variables["ansible_password"],
+        "timeout": 20,
+        "fast_cli": False
+    }
+
+    secret = variables.get("ansible_become_password", "")
+
+    if secret:
+        params["secret"] = secret
+
+    connection = ConnectHandler(**params)
+
+    if variables.get("ansible_become", True):
+        connection.enable()
+
+    return connection
 
 
-def check_hostname(connection, device):
-    actual = connection.find_prompt().strip()
-    actual = actual.rstrip("#>").split("(")[0]
-    expected = HOSTNAMES[device["name"]]
+def check_hostname(connection, name):
+    output = connection.send_command(
+        "show running-config | include ^hostname"
+    )
+
+    expected = "hostname " + HOSTNAMES[name]
+    actual = output.strip() or "missing"
 
     status = "COMPLIANT" if actual == expected else "DRIFT"
 
-    return "GS-01", "hostname", expected, actual, status
+    return "hostname", expected, actual, status
 
 
-def check_syslog(connection, device, policy):
-    expected = policy["syslog_server"]
+def check_syslog(connection, policy):
+    expected = "logging host " + str(policy["syslog_server"])
 
     output = connection.send_command(
-        "show running-config | include logging host"
+        "show running-config | include ^logging host"
     )
 
-    actual = output.strip() or "logging host missing"
+    actual = output.strip() or "missing"
+    lines = [line.strip() for line in output.splitlines()]
 
-    status = "COMPLIANT" if expected in actual else "DRIFT"
+    status = "COMPLIANT" if expected in lines else "DRIFT"
 
-    return "GS-02", "syslog", expected, actual, status
+    return "syslog", expected, actual, status
 
 
-def check_loopback(connection, device, policy):
+def check_loopback(connection, policy):
     loop = policy["router_policy"]["loopback"]
 
     name = loop["name"]
-    ip = loop["ip"]
-    description = loop["description"]
+    ip = str(loop["ip"])
+    mask = str(loop["mask"])
+    description = str(loop["description"])
 
     config = connection.send_command(
-        f"show running-config interface {name}"
+        "show running-config interface " + name
     )
 
     brief = connection.send_command("show ip interface brief")
 
-    ip_ok = ip in config
-    description_ok = f"description {description}" in config
+    lines = [line.strip() for line in config.splitlines()]
 
-    up = False
+    ip_ok = "ip address " + ip + " " + mask in lines
+    description_ok = "description " + description in lines
+
+    interface_up = False
+
     for line in brief.splitlines():
         parts = line.split()
+
         if parts and parts[0] == name and len(parts) >= 6:
-            up = parts[-2].lower() == "up" and parts[-1].lower() == "up"
+            interface_up = (
+                parts[-2].lower() == "up"
+                and parts[-1].lower() == "up"
+            )
 
-    status = "COMPLIANT" if ip_ok and description_ok and up else "DRIFT"
+    expected = "up + " + ip + "/32 + " + description
 
-    if not up:
-        actual = f"{name} shutdown or down"
+    if not interface_up:
+        actual = "shutdown or down"
     elif not ip_ok:
-        actual = f"{name} IP missing or incorrect"
+        actual = "Loopback IP incorrect"
     elif not description_ok:
-        actual = f"{name} description incorrect"
+        actual = "Loopback description incorrect"
     else:
-        actual = f"{ip} up; description OK"
+        actual = ip + " up; description OK"
 
-    return "GS-03", "loopback", ip, actual, status
+    status = (
+        "COMPLIANT"
+        if interface_up and ip_ok and description_ok
+        else "DRIFT"
+    )
+
+    return "loopback", expected, actual, status
 
 
-def check_vlan(connection, device, policy):
+def check_vlan(connection, policy):
     vlan = policy["switch_policy"]["critical_vlan"]
 
     vlan_id = str(vlan["id"])
-    vlan_name = vlan["name"]
+    vlan_name = str(vlan["name"])
 
     output = connection.send_command("show vlan brief")
 
-    actual = "VLAN missing"
+    actual = "missing"
 
     for line in output.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[0] == vlan_id:
-            actual = parts[1]
+
+        if parts and parts[0] == vlan_id:
+            actual = line.strip()
             break
 
-    status = "COMPLIANT" if actual == vlan_name else "DRIFT"
+    parts = actual.split()
 
-    return "GS-04", "vlan", vlan_name, actual, status
+    valid = (
+        len(parts) >= 3
+        and parts[1] == vlan_name
+        and parts[2].lower() == "active"
+    )
+
+    return (
+        "vlan",
+        vlan_name,
+        actual,
+        "COMPLIANT" if valid else "DRIFT"
+    )
 
 
 def poll_device(device, policy, variables):
@@ -136,138 +200,413 @@ def poll_device(device, policy, variables):
     results = []
 
     try:
-        connection = ConnectHandler(
-            device_type="cisco_ios",
-            host=device["host"],
-            username=variables["ansible_user"],
-            password=variables["ansible_password"],
-            secret=variables.get("ansible_become_password", "")
-        )
+        connection = connect_device(device, variables)
+        name = device["name"]
 
-        if variables.get("ansible_become", True):
-            connection.enable()
+        results.append(check_hostname(connection, name))
+        results.append(check_syslog(connection, policy))
 
-        results.append(check_hostname(connection, device))
-        results.append(check_syslog(connection, device, policy))
-
-        if device["role"] == "router":
-            results.append(check_loopback(connection, device, policy))
+        if name == "R1-102":
+            results.append(check_loopback(connection, policy))
         else:
-            results.append(check_vlan(connection, device, policy))
+            results.append(check_vlan(connection, policy))
+
+        return results, None
 
     except Exception as error:
-        codes = (
-            ["GS-01", "GS-02", "GS-03"]
-            if device["role"] == "router"
-            else ["GS-01", "GS-02", "GS-04"]
-        )
-
-        for code in codes:
-            results.append((
-                code, "connection", "-",
-                str(error), "UNREACHABLE"
-            ))
+        return None, str(error)
 
     finally:
         if connection:
             connection.disconnect()
 
-    return device, results
+
+def prepare_csv(filename):
+    new_file = (
+        not os.path.exists(filename)
+        or os.path.getsize(filename) == 0
+    )
+
+    file = open(filename, "a", newline="")
+    writer = csv.writer(file)
+
+    if new_file:
+        writer.writerow([
+            "timestamp", "cycle", "device", "code",
+            "item", "expected", "actual", "status", "action"
+        ])
+
+    return file, writer
 
 
-def poll_all(devices, policy, variables):
-    start = time.time()
-    results = []
+def log_row(writer, cycle, name, item, expected,
+            actual, status, action):
 
-    with ThreadPoolExecutor(max_workers=7) as executor:
-        futures = [
-            executor.submit(poll_device, d, policy, variables)
-            for d in devices
-        ]
+    writer.writerow([
+        now(),
+        cycle,
+        name,
+        LABELS[item],
+        item,
+        expected,
+        actual,
+        status,
+        action
+    ])
 
-        for future in as_completed(futures):
-            results.append(future.result())
 
-    return sorted(results, key=lambda x: x[0]["name"]), time.time() - start
+def run_autoheal(targets, attempt):
+    limit = ",".join(targets)
+
+    command = [
+        "ansible-playbook",
+        "-i", INVENTORY_FILE,
+        PLAYBOOK,
+        "--limit", limit
+    ]
+
+    command_text = " ".join(command)
+
+    print("[AUTO-HEAL] attempt {}/{}".format(
+        attempt, MAX_HEAL_ATTEMPTS
+    ))
+
+    print("$ " + command_text)
+
+    try:
+        process = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=180
+        )
+
+        if process.stdout:
+            print(process.stdout)
+
+        if process.stderr:
+            print(process.stderr)
+
+        print("Exit code:", process.returncode)
+
+        output = process.stdout or ""
+        recap_position = output.find("PLAY RECAP")
+
+        if recap_position >= 0:
+            recap = output[recap_position:].strip()
+        else:
+            recap = "PLAY RECAP tidak ditemukan."
+
+        return {
+            "command": command_text,
+            "exit_code": process.returncode,
+            "recap": recap
+        }
+
+    except subprocess.TimeoutExpired:
+        print("[ERROR] Ansible timeout")
+
+        return {
+            "command": command_text,
+            "exit_code": 124,
+            "recap": "Ansible timeout."
+        }
+
+    except Exception as error:
+        print("[ERROR]", error)
+
+        return {
+            "command": command_text,
+            "exit_code": 1,
+            "recap": str(error)
+        }
+
+
+def save_incident_report(incident):
+    filename = "incident_report_102.md"
+
+    with open(filename, "a") as f:
+        f.write("# Incident Report 102\n\n")
+
+        f.write("## Incident #1\n\n")
+
+        f.write("### Incident Summary\n\n")
+        f.write("- Variant: C\n")
+        f.write("- NPM: 25782102\n")
+        f.write("- Detected at: " + incident["detected"] + "\n")
+        f.write("- Affected devices: ")
+        f.write(", ".join(incident["devices"]) + "\n")
+        f.write("- Total AUTO-HEAL attempts: ")
+        f.write(str(incident["attempts"]) + "\n\n")
+
+        f.write("### Detection Details\n\n")
+
+        for check in incident["details"]:
+            f.write("- Device: " + check["device"] + "\n")
+            f.write("  - Check: " + check["check"] + "\n")
+            f.write("  - Expected: " + check["expected"] + "\n")
+            f.write("  - Actual: " + check["actual"] + "\n\n")
+
+        f.write("### AUTO-HEAL Execution\n\n")
+
+        if not incident["attempt_logs"]:
+            f.write("Tidak ada percobaan AUTO-HEAL yang tercatat.\n\n")
+
+        for attempt in incident["attempt_logs"]:
+            f.write(
+                "#### Attempt {}/{}\n\n".format(
+                    attempt["number"],
+                    MAX_HEAL_ATTEMPTS
+                )
+            )
+
+            f.write("- Command: `" + attempt["command"] + "`\n")
+            f.write("- Exit code: ")
+            f.write(str(attempt["exit_code"]) + "\n\n")
+
+            f.write("PLAY RECAP:\n\n")
+            f.write("```text\n")
+            f.write(attempt["recap"])
+            f.write("\n```\n\n")
+
+        f.write("### Recovery Verification\n\n")
+        f.write("- Recovered at: ")
+        f.write(incident["recovered_at"] + "\n")
+
+        f.write("- Recovery time: ")
+        f.write(incident["recovery_time"] + "\n")
+
+        f.write("- Status: VERIFIED_RECOVERED\n")
+        f.write("- Final result: All devices compliant.\n\n")
+
+        f.write("---\n\n")
 
 
 def main():
+    global incident
+
     inventory, policy = load_data()
 
     devices = get_devices(inventory)
     variables = inventory["all"]["vars"]
 
-    interval = policy["guardian"]["poll_interval"]
-    npm = str(policy["npm_xyz"])
-    csv_file = f"monitoring_log_{npm}.csv"
+    missing = [n for n in DEVICE_ORDER if n not in devices]
 
-    new_file = (
-        not os.path.exists(csv_file)
-        or os.path.getsize(csv_file) == 0
+    if missing:
+        print("[ERROR] Missing inventory:", missing)
+        return
+
+    interval = int(policy["guardian"]["poll_interval"])
+
+    max_attempts = int(
+        policy["guardian"].get("max_heal_attempts", 3)
     )
+
+    npm = str(policy["npm_xyz"])
+
+    csv_file = "monitoring_log_{}.csv".format(npm)
+
+    file, writer = prepare_csv(csv_file)
+
+    print(
+        "[GUARDIAN-{}] monitoring R1, CORE, S1, S2, S3, S4, S5 every {}s"
+        .format(npm, interval)
+    )
+
+    print("Mode: WATCH + AUTO-HEAL + ESCALATION")
+    print("Maximum attempts:", max_attempts)
 
     cycle = 0
 
-    with open(csv_file, "a", newline="") as f:
-        writer = csv.writer(f)
+    try:
+        while True:
+            cycle += 1
 
-        if new_file:
-            writer.writerow([
-                "timestamp", "cycle", "device", "code",
-                "item", "expected", "actual", "status", "action"
-            ])
+            print("\n[{}] === cycle {} ===".format(now(), cycle))
 
-        names = ", ".join(short_name(d["name"]) for d in devices)
+            results = {}
+            start = time.time()
 
-        print(f"[GUARDIAN-{npm}] monitoring {names} every {interval}s")
-        print("Mode: WATCH ONLY | CSV action: NONE")
+            with ThreadPoolExecutor(max_workers=7) as executor:
+                futures = {
+                    executor.submit(
+                        poll_device,
+                        devices[name],
+                        policy,
+                        variables
+                    ): name
+                    for name in DEVICE_ORDER
+                }
 
-        try:
-            while True:
-                cycle += 1
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                for future in as_completed(futures):
+                    results[futures[future]] = future.result()
 
-                print(f"\n[{timestamp}] === cycle {cycle} ===")
+            elapsed = time.time() - start
 
-                results, elapsed = poll_all(
-                    devices, policy, variables
-                )
+            drift_devices = []
+            all_compliant = True
+            current_checks = {}
 
-                row_count = 0
+            for name in DEVICE_ORDER:
+                checks, error = results[name]
 
-                for device, checks in results:
-                    name = short_name(device["name"])
+                short = name.replace("-102", "")
 
-                    for code, item, expected, actual, status in checks:
-                        display = "OK" if status == "COMPLIANT" else status
+                if error:
+                    all_compliant = False
 
-                        if code == "GS-01":
-                            message = f"hostname: {actual}"
-                        elif code == "GS-02":
-                            message = f"syslog: {actual}"
-                        elif code == "GS-03":
-                            message = f"loopback: {actual}"
-                        else:
-                            message = f"vlan: {actual}"
+                    print("[UNREACHABLE] {} {}".format(
+                        short, error
+                    ))
 
-                        print(f"[{display}] {name} {code} {message}")
+                    continue
 
-                        writer.writerow([
-                            timestamp, cycle, device["name"], code,
-                            item, expected, actual, status, "NONE"
-                        ])
+                for item, expected, actual, status in checks:
+                    current_checks[(name, item)] = (
+                        expected,
+                        actual,
+                        status
+                    )
 
-                        row_count += 1
+                    if status == "COMPLIANT":
+                        print("[OK] {} {}".format(
+                            short,
+                            LABELS[item]
+                        ))
 
-                f.flush()
+                        action = "NONE"
 
-                print(f"polled {len(devices)} devices in {elapsed:.2f}s")
-                print(f"CSV rows written: {row_count}")
+                    else:
+                        all_compliant = False
 
-                time.sleep(interval)
+                        print("[DRIFT] {} {}".format(
+                            short,
+                            LABELS[item]
+                        ))
 
-        except KeyboardInterrupt:
-            print("\nGuardian stopped. CSV saved:", csv_file)
+                        print("  Expected:", expected)
+                        print("  Actual  :", actual)
+
+                        action = "TRIGGER_ANSIBLE"
+
+                        if name not in drift_devices:
+                            drift_devices.append(name)
+
+                    log_row(
+                        writer,
+                        cycle,
+                        name,
+                        item,
+                        expected,
+                        actual,
+                        status,
+                        action
+                    )
+
+            print("polled 7 devices in {:.2f}s".format(elapsed))
+
+            # Recovery hanya dicatat setelah satu siklus
+            # penuh menunjukkan seluruh perangkat COMPLIANT.
+
+            if all_compliant and incident is not None:
+                recovery = time.time() - incident["start_time"]
+
+                recovery_text = "{:.2f} seconds".format(recovery)
+
+                for name, item in incident["checks"]:
+                    expected, actual, status = current_checks[
+                        (name, item)
+                    ]
+
+                    log_row(
+                        writer,
+                        cycle,
+                        name,
+                        item,
+                        expected,
+                        actual,
+                        "VERIFIED_RECOVERED",
+                        "RECOVERED"
+                    )
+
+                incident["recovery_time"] = recovery_text
+                incident["recovered_at"] = now()
+
+                print("[RECOVERED] incident #1 closed")
+                print("Time to recover:", recovery_text)
+
+                save_incident_report(incident)
+
+                incident = None
+
+            elif drift_devices:
+                if incident is None:
+                    incident = {
+                        "detected": now(),
+                        "start_time": time.time(),
+                        "attempts": 0,
+                        "devices": [],
+                        "checks": set(),
+                        "details": [],
+                        "attempt_logs": []
+                    }
+
+                for name in drift_devices:
+                    if name not in incident["devices"]:
+                        incident["devices"].append(name)
+
+                for name in drift_devices:
+                    checks, error = results[name]
+
+                    if not error:
+                        for item, expected, actual, status in checks:
+                            if status == "DRIFT":
+                                incident["checks"].add(
+                                    (name, item)
+                                )
+
+                                already_recorded = any(
+                                    detail["device"] == name
+                                    and detail["check"] == LABELS[item]
+                                    for detail in incident["details"]
+                                )
+
+                                if not already_recorded:
+                                    incident["details"].append({
+                                        "device": name,
+                                        "check": LABELS[item],
+                                        "expected": expected,
+                                        "actual": actual
+                                    })
+
+                if incident["attempts"] < max_attempts:
+                    incident["attempts"] += 1
+
+                    attempt_result = run_autoheal(
+                        drift_devices,
+                        incident["attempts"]
+                    )
+
+                    incident["attempt_logs"].append({
+                        "number": incident["attempts"],
+                        "command": attempt_result["command"],
+                        "exit_code": attempt_result["exit_code"],
+                        "recap": attempt_result["recap"]
+                    })
+
+                else:
+                    print("[ESCALATE] Maximum heal attempts reached")
+
+            file.flush()
+
+            time.sleep(interval)
+
+    except KeyboardInterrupt:
+        print("\nMonitoring stopped.")
+        print("CSV saved:", csv_file)
+
+    finally:
+        file.close()
 
 
 if __name__ == "__main__":
